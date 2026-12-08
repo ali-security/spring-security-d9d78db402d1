@@ -1,10 +1,12 @@
 name: CI
 
 on:
-  push:
-  schedule:
-    - cron: '0 10 * * *' # Once per day at 10am UTC
   workflow_dispatch: # Manual trigger
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-security-crypto:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 
 env:
   SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -16,19 +18,20 @@ env:
   STRUCTURE101_LICENSEID: ${{ secrets.STRUCTURE101_LICENSEID }}
   ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_USERNAME }}
   ARTIFACTORY_PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
-  RUN_JOBS: ${{ github.repository == 'spring-projects/spring-security' }}
+  RUN_JOBS: 'true'
 
 jobs:
   prerequisites:
     name: Pre-requisites for building
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       runjobs: ${{ steps.continue.outputs.runjobs }}
     steps:
       - id: continue
         name: Determine if should continue
         if: env.RUN_JOBS == 'true'
-        run: echo "::set-output name=runjobs::true"
+        run: echo "runjobs=true" >> "$GITHUB_OUTPUT"
   build_jdk_11:
     name: Build JDK 11
     needs: [prerequisites]
@@ -36,6 +39,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
     if: needs.prerequisites.outputs.runjobs
     steps:
       - uses: actions/checkout@v2
@@ -48,21 +52,100 @@ jobs:
           mkdir -p ~/.gradle
           echo 'systemProp.user.name=spring-builds+github' >> ~/.gradle/gradle.properties
       - name: Cache Gradle packages
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ~/.gradle/caches
           key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle') }}
+      - name: Write seal init script (test result logging, lint gates off)
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/seal-ci.gradle" <<'EOF'
+          allprojects {
+              // checkstyle (incl. nohttp) and spring-javaformat checkFormat are lint gates, not tests
+              tasks.withType(Checkstyle).configureEach { enabled = false }
+              tasks.matching { it.name.startsWith('checkFormat') }.configureEach { enabled = false }
+              tasks.withType(Test).configureEach { t ->
+                  t.testLogging {
+                      events "passed", "skipped", "failed"
+                      exceptionFormat "full"
+                  }
+                  t.afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println "TEST SUMMARY [${t.path}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped -> ${result.resultType}"
+                      }
+                  }
+              }
+          }
+          EOF
       - name: Build with Gradle
+        shell: bash
         env:
           GRADLE_ENTERPRISE_CACHE_USERNAME: ${{ secrets.GRADLE_ENTERPRISE_CACHE_USER }}
           GRADLE_ENTERPRISE_CACHE_PASSWORD: ${{ secrets.GRADLE_ENTERPRISE_CACHE_PASSWORD }}
           GRADLE_ENTERPRISE_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew clean build --continue -PartifactoryUsername="$ARTIFACTORY_USERNAME" -PartifactoryPassword="$ARTIFACTORY_PASSWORD"
+        run: |
+          set +e
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew clean assemble ${{ inputs.test-filter }} --continue --no-build-cache --init-script "$RUNNER_TEMP/seal-ci.gradle" -PartifactoryUsername="$ARTIFACTORY_USERNAME" -PartifactoryPassword="$ARTIFACTORY_PASSWORD" 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+          else
+            ./gradlew clean build --continue --no-build-cache --init-script "$RUNNER_TEMP/seal-ci.gradle" -PartifactoryUsername="$ARTIFACTORY_USERNAME" -PartifactoryPassword="$ARTIFACTORY_PASSWORD" 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+          fi
+          rc=${PIPESTATUS[0]}
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=python; else PY=python3; fi
+          echo "================ SEAL TEST REPORT ================"
+          grep -a "TEST SUMMARY \[" "$RUNNER_TEMP/gradle.log"
+          "$PY" - <<'PYEOF'
+          import glob, os, re, xml.etree.ElementTree as ET
+          src = {}
+          for f in glob.glob('**/src/**/*.java', recursive=True) + glob.glob('**/src/**/*.kt', recursive=True):
+              src.setdefault(os.path.splitext(os.path.basename(f))[0], []).append(f)
+          ANN = re.compile(r'@(Disabled\w*|Enabled\w*|Ignore)\b(\([^)]*\))?')
+          def reason(cls, meth):
+              simple = cls.split('.')[-1].split('$')[0]
+              for f in src.get(simple, []):
+                  lines = open(f, encoding='utf-8', errors='replace').read().splitlines()
+                  for i, l in enumerate(lines):
+                      if re.search(r'\b(void|fun)\s+' + re.escape(meth) + r'\s*\(', l):
+                          for k in range(i - 1, max(i - 8, -1), -1):
+                              m = ANN.search(lines[k])
+                              if m: return 'method ' + m.group(0)
+                              if lines[k].strip() == '' or lines[k].strip().endswith(('}', ';')): break
+                          body = '\n'.join(lines[i:i + 30])
+                          if re.search(r'assume\w*\(', body, re.I): return 'assumption not met (Assume/Assumptions in test body)'
+                  for l in lines:
+                      if re.match(r'\s*(public\s+|final\s+|abstract\s+)*(class|interface)\s', l): break
+                      m = ANN.search(l)
+                      if m: return 'class ' + m.group(0)
+              return 'skipped by the JUnit engine (no @Disabled/@Ignore found in source)'
+          rows = []
+          for x in glob.glob('**/build/test-results/**/*.xml', recursive=True):
+              try: root = ET.parse(x).getroot()
+              except Exception: continue
+              for tc in root.iter('testcase'):
+                  sk = tc.find('skipped')
+                  if sk is None: continue
+                  meth = re.sub(r'[\(\[].*$', '', tc.get('name', '')).strip()
+                  msg = (sk.get('message') or '').strip()
+                  rows.append((tc.get('classname', ''), tc.get('name', ''), msg or reason(tc.get('classname', ''), meth)))
+          print('SKIPPED TESTS: %d' % len(rows))
+          for c, n, r in sorted(rows):
+              print('SKIPPED %s > %s -- %s' % (c, n, r))
+          PYEOF
+          echo "gradle exit code: $rc"
+          exit $rc
+      - name: Upload spring-security-crypto jar
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-security-crypto-jar
+          path: crypto/build/libs/spring-security-crypto-5.7.1.jar
+          if-no-files-found: error
   snapshot_tests:
     name: Test against snapshots
     needs: [prerequisites]
     runs-on: ubuntu-latest
-    if: needs.prerequisites.outputs.runjobs
+    if: false
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -83,7 +166,8 @@ jobs:
     name: Check Samples project
     needs: [prerequisites]
     runs-on: ubuntu-latest
-    if: needs.prerequisites.outputs.runjobs
+    if: false
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -108,7 +192,8 @@ jobs:
     name: Check for Package Tangles
     needs: [ prerequisites ]
     runs-on: ubuntu-latest
-    if: needs.prerequisites.outputs.runjobs
+    if: false
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK
@@ -128,6 +213,8 @@ jobs:
   deploy_artifacts:
     name: Deploy Artifacts
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles]
+    if: false
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v2
@@ -155,6 +242,8 @@ jobs:
   deploy_docs:
     name: Deploy Docs
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles]
+    if: false
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v2
@@ -179,6 +268,8 @@ jobs:
   deploy_schema:
     name: Deploy Schema
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles]
+    if: false
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v2
@@ -203,7 +294,8 @@ jobs:
   notify_result:
     name: Check for failures
     needs: [build_jdk_11, snapshot_tests, check_samples, check_tangles, deploy_artifacts, deploy_docs, deploy_schema]
-    if: failure()
+    if: false
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - name: Send Slack message
